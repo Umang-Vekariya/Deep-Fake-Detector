@@ -1,149 +1,209 @@
-import os
-import cv2
-import numpy as np
-import tensorflow as tf
-from tensorflow.keras.applications import MobileNetV2
-from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
-from tensorflow.keras.layers import Dense, GlobalAveragePooling2D, Dropout
-from tensorflow.keras.models import Model
-from tensorflow.keras.optimizers import Adam
-from tensorflow.keras.losses import BinaryCrossentropy
-from sklearn.model_selection import train_test_split
-from tqdm import tqdm
+"""Train a MobileNetV2 frame classifier and evaluate held-out videos."""
 
-np.random.seed(42)
-tf.random.set_seed(42)
+import argparse
+import json
+import logging
+from pathlib import Path
 
-tf.config.optimizer.set_jit(True)
-
-IMG_SIZE = 128
-FRAMES_PER_VIDEO = 8
-EPOCHS = 7
-BATCH_SIZE = 64
-VAL_VIDEO_COUNT = 100
-
-face_cascade = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+from deepfake_utils import (
+    ROOT,
+    FrameConfig,
+    FrameExtractor,
+    VideoError,
+    aggregate_probabilities,
+    list_videos,
+    require_tensorflow,
+    save_config,
+    split_videos,
 )
 
-def extract_frames(video_path):
-    cap = cv2.VideoCapture(video_path)
-    frames = []
+LOGGER = logging.getLogger(__name__)
 
-    length = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    if length <= 0:
-        cap.release()
-        return frames
 
-    indices = np.linspace(0, length - 1, FRAMES_PER_VIDEO, dtype=int)
-    jitter = np.random.randint(-2, 3, size=len(indices))
-    indices = np.clip(indices + jitter, 0, length - 1)
-
-    for idx in indices:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
-        ret, frame = cap.read()
-        if not ret:
-            continue
-
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        faces = face_cascade.detectMultiScale(
-            gray, scaleFactor=1.3, minNeighbors=5, minSize=(40, 40)
+def build_model(config, weights="imagenet"):
+    tf = require_tensorflow()
+    try:
+        base = tf.keras.applications.MobileNetV2(
+            weights=weights,
+            include_top=False,
+            input_shape=(config.image_size, config.image_size, 3),
         )
+    except Exception as error:
+        # Keras raises a plain Exception for weight download failures.
+        raise RuntimeError(
+            f"Could not initialize MobileNetV2. The first training run needs internet "
+            f"access to download ImageNet weights. Details: {error}"
+        ) from error
+    # Train the classifier first; keep ImageNet features and batch statistics fixed.
+    base.trainable = False
+    inputs = tf.keras.Input(shape=(config.image_size, config.image_size, 3))
+    features = base(inputs, training=False)
+    features = tf.keras.layers.GlobalAveragePooling2D()(features)
+    features = tf.keras.layers.Dense(256, activation="relu")(features)
+    features = tf.keras.layers.Dropout(0.35)(features)
+    features = tf.keras.layers.Dense(64, activation="relu")(features)
+    outputs = tf.keras.layers.Dense(1, activation="sigmoid")(features)
+    model = tf.keras.Model(inputs, outputs)
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(1e-3),
+        loss=tf.keras.losses.BinaryCrossentropy(label_smoothing=0.02),
+        metrics=["accuracy"],
+        jit_compile=False,
+    )
+    return model
 
-        if len(faces) > 0:
-            x, y, w, h = faces[0]
-            face = frame[y:y+h, x:x+w]
-            if face.size > 0:
-                frame = face
 
-        frame = cv2.resize(frame, (IMG_SIZE, IMG_SIZE))
-        frame = preprocess_input(frame.astype(np.float32))
-        frames.append(frame)
+def make_dataset(videos, extractor, batch_size, seed, shuffle):
+    """Decode a few videos at a time instead of loading the dataset into RAM."""
+    import math
+    import random
 
-    cap.release()
-    return frames
+    import numpy as np
 
-def load_videos(folder):
-    return [os.path.join(folder, f) for f in os.listdir(folder)]
+    tf = require_tensorflow()
 
-real_videos = load_videos("train/real")
-fake_videos = load_videos("train/fake")
+    class VideoBatches(tf.keras.utils.PyDataset):
+        def __init__(self):
+            super().__init__(workers=1, use_multiprocessing=False, max_queue_size=1)
+            self.videos = list(videos)
+            self.videos_per_batch = max(1, batch_size // extractor.config.frames_per_video)
+            self.rng = random.Random(seed)
+            if shuffle:
+                self.rng.shuffle(self.videos)
 
-real_train, real_val = train_test_split(
-    real_videos, test_size=VAL_VIDEO_COUNT // 2, random_state=42
-)
-fake_train, fake_val = train_test_split(
-    fake_videos, test_size=VAL_VIDEO_COUNT // 2, random_state=42
-)
+        def __len__(self):
+            return math.ceil(len(self.videos) / self.videos_per_batch)
 
-train_videos = [(v, 0) for v in real_train] + [(v, 1) for v in fake_train]
-val_videos   = [(v, 0) for v in real_val]   + [(v, 1) for v in fake_val]
+        def __getitem__(self, index):
+            if not 0 <= index < len(self):
+                raise IndexError(index)
+            start = index * self.videos_per_batch
+            features, labels = [], []
+            for path, label in self.videos[start : start + self.videos_per_batch]:
+                # Videos were checked before splitting. A later read error must stop training.
+                frames = extractor.extract(path)
+                features.append(frames)
+                labels.extend([label] * len(frames))
+            return np.concatenate(features), np.asarray(labels, dtype=np.float32).reshape(-1, 1)
 
-print(f"Training videos: {len(train_videos)}")
-print(f"Validation videos: {len(val_videos)}")
+        def on_epoch_end(self):
+            if shuffle:
+                self.rng.shuffle(self.videos)
 
-X_train, y_train = [], []
+    return VideoBatches()
 
-for video, label in tqdm(train_videos, desc="Loading training data"):
-    frames = extract_frames(video)
-    if len(frames) >= FRAMES_PER_VIDEO // 2:
-        X_train.extend(frames)
-        y_train.extend([label] * len(frames))
 
-X_train = np.array(X_train)
-y_train = np.array(y_train)
+def evaluate_videos(model, videos, extractor):
+    correct = 0
+    for path, label in videos:
+        frames = extractor.extract(path)
+        probability = aggregate_probabilities(
+            model.predict(frames, verbose=0),
+            extractor.config.top_k,
+            expected_frames=len(frames),
+        )
+        correct += int((probability >= extractor.config.threshold) == label)
+    if not videos:
+        raise ValueError("No validation videos available")
+    return correct / len(videos)
 
-print("Total training frames:", len(X_train))
-if len(X_train) == 0:
-    raise RuntimeError("No training frames extracted")
 
-base_model = MobileNetV2(
-    weights="imagenet",
-    include_top=False,
-    input_shape=(IMG_SIZE, IMG_SIZE, 3)
-)
+def parser():
+    result = argparse.ArgumentParser(description=__doc__)
+    result.add_argument("--train-dir", type=Path, default=ROOT / "train")
+    result.add_argument("--model", type=Path, default=ROOT / "deepfake_fast.keras")
+    result.add_argument("--epochs", type=int, default=7)
+    result.add_argument(
+        "--batch-size", type=int, default=64, help="Maximum sampled frames per batch"
+    )
+    result.add_argument("--validation-fraction", type=float, default=0.2)
+    result.add_argument("--seed", type=int, default=42)
+    result.add_argument("--image-size", type=int, default=128)
+    result.add_argument("--frames-per-video", type=int, default=8)
+    result.add_argument("--min-frames", type=int, default=3)
+    result.add_argument("--top-k", type=int, default=3)
+    result.add_argument("--threshold", type=float, default=0.5)
+    return result
 
-for layer in base_model.layers[:-40]:
-    layer.trainable = False
-for layer in base_model.layers[-40:]:
-    layer.trainable = True
 
-x = GlobalAveragePooling2D()(base_model.output)
-x = Dense(256, activation="relu")(x)
-x = Dropout(0.35)(x)
-x = Dense(64, activation="relu")(x)
-output = Dense(1, activation="sigmoid")(x)
+def train(args):
+    config = FrameConfig(
+        args.image_size, args.frames_per_video, args.min_frames, args.top_k, args.threshold
+    )
+    if args.epochs < 1 or args.batch_size < config.frames_per_video:
+        raise ValueError("epochs must be positive and batch-size must be at least frames-per-video")
+    if not 0 < args.validation_fraction < 1:
+        raise ValueError("validation-fraction must be between 0 and 1")
+    if args.model.suffix != ".keras":
+        raise ValueError("Model output must end in .keras")
+    candidates = [
+        (path, label)
+        for label, name in ((0, "real"), (1, "fake"))
+        for path in list_videos(args.train_dir / name)
+    ]
+    # Validate class sizes before loading TensorFlow or downloading weights.
+    split_videos(candidates, args.validation_fraction, args.seed)
+    extractor = FrameExtractor(config)
+    usable, skipped = [], []
+    for path, label in candidates:
+        try:
+            extractor.extract(path)
+        except VideoError as error:
+            LOGGER.warning("Skipping %s", error)
+            skipped.append({"path": str(path), "error": str(error)})
+        else:
+            usable.append((path, label))
+    training, validation = split_videos(usable, args.validation_fraction, args.seed)
+    LOGGER.info(
+        "Training: %s videos; validation: %s; skipped: %s",
+        len(training),
+        len(validation),
+        len(skipped),
+    )
+    tf = require_tensorflow()
+    tf.keras.utils.set_random_seed(args.seed)
+    training_data = make_dataset(training, extractor, args.batch_size, args.seed, True)
+    validation_data = make_dataset(validation, extractor, args.batch_size, args.seed, False)
+    model = build_model(config)
+    model.fit(
+        training_data,
+        validation_data=validation_data,
+        epochs=args.epochs,
+        shuffle=False,
+        callbacks=[
+            tf.keras.callbacks.EarlyStopping(
+                monitor="val_loss", patience=3, restore_best_weights=True
+            ),
+            tf.keras.callbacks.TerminateOnNaN(),
+        ],
+    )
+    accuracy = evaluate_videos(model, validation, extractor)
+    args.model.parent.mkdir(parents=True, exist_ok=True)
+    model.save(args.model)
+    save_config(args.model, config)
+    report = {
+        "seed": args.seed,
+        "training_videos": [str(p) for p, _ in training],
+        "validation_videos": [str(p) for p, _ in validation],
+        "skipped_videos": skipped,
+        "video_validation_accuracy": accuracy,
+    }
+    args.model.with_suffix(".metrics.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    LOGGER.info("Video validation accuracy: %.2f%% (%s videos)", accuracy * 100, len(validation))
+    LOGGER.info("Saved model and preprocessing configuration: %s", args.model)
 
-model = Model(base_model.input, output)
 
-model.compile(
-    optimizer=Adam(1e-5),
-    loss=BinaryCrossentropy(label_smoothing=0.02),
-    metrics=["accuracy"]
-)
+def main(argv=None):
+    argument_parser = parser()
+    args = argument_parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    try:
+        train(args)
+    except (ValueError, OSError, RuntimeError, ImportError) as error:
+        argument_parser.exit(1, f"Error: {error}\n")
 
-model.fit(
-    X_train,
-    y_train,
-    epochs=EPOCHS,
-    batch_size=BATCH_SIZE
-)
 
-correct = 0
-
-for video, label in tqdm(val_videos, desc="Validating"):
-    frames = extract_frames(video)
-    if len(frames) < 3:
-        continue
-
-    preds = model.predict(np.array(frames), verbose=0).flatten()
-    video_prob = np.mean(np.sort(preds)[-3:])   # 🔒 stable aggregation
-    pred_label = 1 if video_prob >= 0.5 else 0
-
-    if pred_label == label:
-        correct += 1
-
-val_accuracy = correct / len(val_videos)
-print(f"\n📊 FINAL VIDEO-LEVEL VALIDATION ACCURACY: {val_accuracy * 100:.2f}%")
-
-model.save("deepfake_fast.h5")
+if __name__ == "__main__":
+    main()
