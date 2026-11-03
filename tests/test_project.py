@@ -279,6 +279,41 @@ def test_failed_csv_write_preserves_previous_output(tmp_path):
     assert not list(tmp_path.glob("*.tmp"))
 
 
+@pytest.mark.parametrize(
+    "output_name", ["model.keras", "model.keras.json", "input.csv", "clip.avi"]
+)
+def test_prediction_refuses_to_overwrite_inputs(tmp_path, monkeypatch, output_name):
+    import predict_fast as prediction
+
+    model = tmp_path / "model.keras"
+    model.write_bytes(b"existing model")
+    save_config(model, FrameConfig())
+    (tmp_path / "clip.avi").write_bytes(b"existing video")
+    manifest = tmp_path / "input.csv"
+    manifest.write_text("filename\nclip.avi\n", encoding="utf-8")
+    original_files = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+
+    def unexpected_tensorflow():
+        pytest.fail("Output collisions must be rejected before loading the model")
+
+    monkeypatch.setattr(prediction, "require_tensorflow", unexpected_tensorflow)
+    args = prediction.parser().parse_args(
+        [
+            "--model",
+            str(model),
+            "--test-dir",
+            str(tmp_path),
+            "--input-csv",
+            str(manifest),
+            "--output",
+            str(tmp_path / output_name),
+        ]
+    )
+    with pytest.raises(ValueError, match="Output path must differ"):
+        prediction.predict(args)
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == original_files
+
+
 @pytest.mark.parametrize("script", ["train_model_fast.py", "predict_fast.py"])
 def test_cli_help_and_missing_inputs_are_clear(script, tmp_path):
     script_path = Path(__file__).resolve().parents[1] / script
