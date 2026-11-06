@@ -242,6 +242,9 @@ def test_prediction_needs_no_manifest_and_preserves_csv_order(video_factory, tmp
         "filename,id\na.avi,1,extra\n",
         "filename,id\n,1\n",
         "filename\n",
+        'filename\n"clip.avi',
+        'filename\n"clip.avi"extra\n',
+        '"filename\n',
     ],
 )
 def test_bad_manifest_fails(tmp_path, content):

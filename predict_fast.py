@@ -28,11 +28,14 @@ def load_rows(test_dir, input_csv=None):
         fields = ["filename"]
     else:
         with Path(input_csv).open(newline="", encoding="utf-8-sig") as stream:
-            reader = csv.DictReader(stream)
-            fields = reader.fieldnames or []
-            if "filename" not in fields or len(fields) != len(set(fields)):
-                raise ValueError("Input CSV must have unique headers and a filename column")
-            rows = list(reader)
+            try:
+                reader = csv.DictReader(stream, strict=True)
+                fields = reader.fieldnames or []
+                if "filename" not in fields or len(fields) != len(set(fields)):
+                    raise ValueError("Input CSV must have unique headers and a filename column")
+                rows = list(reader)
+            except csv.Error as error:
+                raise ValueError(f"Malformed input CSV: {error}") from error
     if not rows:
         raise ValueError("No videos to predict")
     for row in rows:
