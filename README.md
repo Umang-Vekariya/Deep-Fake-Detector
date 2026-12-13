@@ -116,7 +116,8 @@ python predict_fast.py --input-csv test_public.csv
 
 The manifest needs a `filename` column. Filenames must be relative to `--test-dir`
 and remain within that directory. Missing files and unreadable videos stop the
-run with an error; an existing output is preserved. To process the rest instead:
+run with an error; malformed CSV quoting is rejected before any model work starts;
+an existing output is preserved. To process the rest instead:
 
 ```bash
 python predict_fast.py --skip-errors
