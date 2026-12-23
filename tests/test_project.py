@@ -230,6 +230,12 @@ def test_prediction_needs_no_manifest_and_preserves_csv_order(video_factory, tmp
     assert [row["filename"] for row in rows] == ["z.avi", "a.avi"]
     assert fields == ["filename", "id"]
 
+    bom_manifest = tmp_path / "bom.csv"
+    bom_manifest.write_text("\ufefffilename\nz.avi\n", encoding="utf-8")
+    rows, fields = load_rows(tmp_path, bom_manifest)
+    assert rows == [{"filename": "z.avi"}]
+    assert fields == ["filename"]
+
 
 @pytest.mark.parametrize(
     "content",
