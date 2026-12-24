@@ -149,6 +149,10 @@ def test_top_three_aggregation():
     assert aggregate_probabilities([[0.1], [0.4], [0.8], [0.9]]) == pytest.approx(0.7)
     with pytest.raises(ValueError, match="different number"):
         aggregate_probabilities([0.2], expected_frames=3)
+    with pytest.raises(ValueError, match="cannot exceed"):
+        aggregate_probabilities([0.2, 0.8], top_k=3)
+    with pytest.raises(ValueError, match="positive integer"):
+        aggregate_probabilities([0.2, 0.8], top_k=1.5)
 
 
 @pytest.mark.parametrize(

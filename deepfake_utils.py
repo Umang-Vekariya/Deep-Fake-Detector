@@ -166,8 +166,10 @@ def aggregate_probabilities(predictions, top_k=3, expected_frames=None):
         raise ValueError("Model returned a different number of probabilities than input frames")
     if not np.isfinite(values).all() or np.any((values < 0) | (values > 1)):
         raise ValueError("Model returned invalid probabilities")
-    if top_k < 1:
-        raise ValueError("top_k must be positive")
+    if type(top_k) is not int or top_k < 1:
+        raise ValueError("top_k must be a positive integer")
+    if top_k > len(values):
+        raise ValueError("top_k cannot exceed the number of probabilities")
     return float(np.sort(values)[-top_k:].mean())
 
 
